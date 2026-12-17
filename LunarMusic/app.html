@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="lunar-native" content="1">
 <meta name="lunar-engine" content="1">
-<meta name="lunar-version" content="2.9">
+<meta name="lunar-version" content="3.0">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>Lunar Music</title>
 <link rel="icon" id="favicon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%230b1024'/%3E%3Cpath d='M41 12a21 21 0 1 0 11 30A17 17 0 0 1 41 12z' fill='%23e9eeff'/%3E%3C/svg%3E">
@@ -761,6 +761,7 @@ body.clunk.native .path,body.clunk.native .search input,body.clunk.native .plnam
     <label class="field"><span>Twinkling stars</span><input type="checkbox" class="sw" id="tStars"></label>
     <label class="field"><span>Moon in the sky</span><input type="checkbox" class="sw" id="tMoon"></label>
     <label class="field"><span>Ring of light around artwork</span><input type="checkbox" class="sw" id="tRing"></label>
+    <label class="field"><span>Shake on big beats</span><input type="range" id="sShake" min="0" max="200" title="Left is off"></label>
     <label class="field"><span>Match colors to the artwork</span><input type="checkbox" class="sw" id="tArt"></label>
     <div class="ios-only">
       <label class="field"><span>Lyrics on the lock screen and CarPlay</span><input type="checkbox" class="sw" id="tCarLyr"></label>
@@ -1331,6 +1332,11 @@ function playlistChanged(p){
    Newest first. PAGE_VERSION is what this copy of the page is; the log is shown in Settings,
    and the entries someone has not seen yet pop up once after the app updates itself. */
 var CHANGELOG = [
+  { v: '3.0', when: 'Dec 16', notes: [
+    'The player shakes on big beats, like heavy drums and loud hits (Settings > Scene > Shake on big beats sets how hard, or turns it off)',
+    'Windows: previous, play/pause, next and mute buttons in the taskbar preview (needs the newest Lunar Music.exe)',
+    'Windows: the newest Lunar Music.exe opens in its own window, so the music keeps playing while it is closed to the hidden icons'
+  ] },
   { v: '2.9', when: 'Nov 26', notes: [
     'Lunar Music for Meta Quest: a new app (APK) for the headset, with the same player in a window',
     'On the Quest, once you sign in to Google Drive (Settings > Sync with Google Drive), songs, icons and lyrics play straight from your Drive instead of being stored on the headset',
@@ -1791,6 +1797,25 @@ $('mute').addEventListener('click', function(){
   if(audio.volume > 0){ lastVol = audio.volume; setVol(0); } else setVol(lastVol || 0.8);
 });
 
+/* ---------- Windows taskbar preview buttons ----------
+   Lunar Music.exe (newest) puts previous / play-pause / next / mute buttons under the taskbar
+   preview. It calls lunarThumb() when one is pressed, and this page tells it what to show. */
+var THUMB_OK = false, thumbSent = '';
+window.lunarThumb = function(cmd){
+  if(cmd === 'prev') prev();
+  else if(cmd === 'toggle') toggle();
+  else if(cmd === 'next') next();
+  else if(cmd === 'mute') $('mute').dispatchEvent(new Event('click'));
+};
+function tellThumb(){
+  if(!THUMB_OK) return;
+  var k = JSON.stringify({ playing: !audio.paused, muted: audio.volume === 0, song: cur >= 0 && songs[cur] ? songs[cur].name : '' });
+  if(k === thumbSent) return;
+  thumbSent = k;
+  fetch('/api/thumb', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: k }).catch(function(){ thumbSent = ''; });
+}
+['play', 'pause', 'volumechange', 'loadedmetadata'].forEach(function(n){ audio.addEventListener(n, tellThumb); });
+
 /* ---------- big song list ---------- */
 var libFull = !!load('libfull', false);
 var ICON_UP = '<path d="M12 6.5 19.4 14 18 15.4l-6-6-6 6L4.6 14z"/>', ICON_DOWN = '<path d="M12 17.5 4.6 10 6 8.6l6 6 6-6L19.4 10z"/>';
@@ -1877,7 +1902,7 @@ if('mediaSession' in navigator){
 }
 
 /* ---------- visualizer: a corona of light around the moon ---------- */
-var actx = null, analyser = null, freq = null;
+var actx = null, analyser = null, freq = null, beatAn = null, beatFreq = null, beatWave = null;
 function initAudio(){
   if(NATIVE) return;
   if(actx){ if(actx.state === 'suspended') actx.resume(); return; }
@@ -1886,8 +1911,11 @@ function initAudio(){
     actx = new AC();
     var src = actx.createMediaElementSource(audio);
     analyser = actx.createAnalyser(); analyser.fftSize = 256; analyser.smoothingTimeConstant = 0.84;
-    src.connect(analyser); analyser.connect(actx.destination);
+    beatAn = actx.createAnalyser(); beatAn.fftSize = 1024; beatAn.smoothingTimeConstant = 0.1;
+    beatAn.minDecibels = -85; beatAn.maxDecibels = -12;           // headroom, so loud bass does not just sit at the top
+    src.connect(beatAn); beatAn.connect(analyser); analyser.connect(actx.destination);
     freq = new Uint8Array(analyser.frequencyBinCount);
+    beatFreq = new Uint8Array(beatAn.frequencyBinCount); beatWave = new Uint8Array(beatAn.fftSize);
   }catch(e){ analyser = null; }
 }
 var viz = $('viz'), vctx = viz.getContext('2d'), BARS = 72, levels = new Float32Array(BARS);
@@ -1933,8 +1961,68 @@ function drawStars(t){
 }
 addEventListener('resize', sizeStars);
 var still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+/* ---------- shake on big beats ----------
+   Watches the kick-drum range (about 40-150 Hz) for sudden jumps above its recent average, and the
+   overall loudness for big surges (crashes, drops). Each hit gives the player a short, springy
+   shake and the moon a little punch; harder hits shake harder. */
+var beat = { avg: 0, prev: 0, loudAvg: 0, last: -1e9, lastLevel: -1, n: 0 };
+var shake = { amp: 0, at: 0, dx: 0, dy: 0, dr: 0, on: false };
+var nowPanel = document.querySelector('.now'), moonDisc = document.querySelector('.disc');
+function findBeat(t){
+  var e, loud;
+  if(beatAn && !audio.paused){
+    beatAn.getByteFrequencyData(beatFreq);
+    var hz = actx.sampleRate / beatAn.fftSize, a = Math.max(1, Math.round(40 / hz)), b = Math.max(a, Math.round(150 / hz)), sum = 0;
+    for(var i = a; i <= b; i++) sum += beatFreq[i];
+    e = sum / ((b - a + 1) * 255);
+    beatAn.getByteTimeDomainData(beatWave);
+    var sq = 0;
+    for(var j = 0; j < beatWave.length; j += 2){ var v = (beatWave[j] - 128) / 128; sq += v * v; }
+    loud = Math.min(1, Math.sqrt(sq / (beatWave.length / 2)) * 2.4);
+  } else if(NATIVE && !QUEST && !audio.paused && audio.level > 0){  // (the Quest app cannot measure loudness)
+    if(audio.level === beat.lastLevel) return 0;                     // the phone reports loudness a few times a second
+    beat.lastLevel = audio.level;
+    e = loud = Math.min(1, audio.level * 1.6);
+    if(++beat.n < 6){ beat.avg = beat.loudAvg = beat.prev = e; return 0; }   // learn the song's normal level first
+  } else { beat.prev = 0; beat.n = 0; return 0; }
+  var hit = 0, gap = t - beat.last;
+  if(e > 0.38 && e > beat.avg * 1.25 + 0.05 && e - beat.prev > 0.04 && gap > 140)
+    hit = Math.min(1, Math.max(0.3, (e - beat.avg) / 0.32));
+  if(loud > 0.32 && loud > beat.loudAvg * 1.55 + 0.05 && gap > 220)
+    hit = Math.max(hit, Math.min(1, Math.max(0.35, (loud - beat.loudAvg) / 0.4)));
+  beat.avg += (e - beat.avg) * (NATIVE ? 0.25 : 0.05);
+  beat.loudAvg += (loud - beat.loudAvg) * (NATIVE ? 0.2 : 0.03);
+  beat.prev = e;
+  if(hit) beat.last = t;
+  return hit;
+}
+function shakeNow(power){
+  var ang = Math.random() * 6.2832;
+  shake.amp = Math.min(1.2, Math.max(shake.amp * 0.5, power)); shake.at = performance.now();
+  shake.dx = Math.cos(ang); shake.dy = Math.sin(ang) * 0.7; shake.dr = Math.random() < 0.5 ? -1 : 1;
+}
+function drawShake(t){
+  var strength = ui.shake / 100;
+  if(strength > 0 && !still){
+    var hit = findBeat(t);
+    if(hit) shakeNow(hit);
+  }
+  var age = (t - shake.at) / 1000, env = shake.amp * Math.exp(-age / 0.13);
+  if(env < 0.01 || strength <= 0 || still){
+    if(shake.on){ nowPanel.style.translate = nowPanel.style.rotate = moonDisc.style.scale = moonDisc.style.filter = ''; shake.on = false; }
+    return;
+  }
+  var wob = Math.cos(age * 2 * Math.PI * 13), k = env * strength;
+  nowPanel.style.translate = (shake.dx * wob * 10 * k).toFixed(2) + 'px ' + (shake.dy * wob * 10 * k).toFixed(2) + 'px';
+  nowPanel.style.rotate = (shake.dr * wob * 0.7 * k).toFixed(3) + 'deg';
+  moonDisc.style.scale = (1 + 0.06 * k * Math.max(0, wob)).toFixed(4);
+  moonDisc.style.filter = 'brightness(' + (1 + 0.3 * k).toFixed(3) + ')';
+  shake.on = true;
+}
+
 function frame(t){
   if(!document.hidden){
+    drawShake(t);
     if(ui.ring && !ui.clunk){ drawViz(t); ringShown = true; }
     else if(ringShown){ vctx.clearRect(0, 0, viz.width, viz.height); ringShown = false; }
     if(!still && ui.stars && !ui.clunk) drawStars(t);
@@ -2177,7 +2265,7 @@ var THEMES = {
   cyber:   { name: 'Cyber',      accent: '#7dfcff', accent2: '#ff2fb3', bg: '#0a0a14', ink: '#f2fbff' }
 };
 var DEFAULT_UI = { theme: 'lunar', accent: '#b8c6ff', accent2: '#6054be', bg: '#0a0f26', ink: '#eef1fb',
-                   blur: 26, tint: 100, radius: 26, square: false, stars: true, moon: true, ring: true, clunk: false,
+                   blur: 26, tint: 100, radius: 26, square: false, stars: true, moon: true, ring: true, shake: 100, clunk: false,
                    compact: false, lyrSize: 100, artColor: false, carLyrics: false };
 var ui = {}, vizRGB = '226,233,255', ringShown = true, saveTimer = 0, customIcon = false, iconVersion = 0;
 var MOON_FAVICON = $('favicon').getAttribute('href');
@@ -2230,6 +2318,7 @@ function applyUI(){
   st.setProperty('--lyr', ui.lyrSize / 100);
   document.body.classList.toggle('compact', ui.compact);
   $('tCompact').checked = ui.compact; $('tArt').checked = ui.artColor; $('sLyr').value = ui.lyrSize; fill($('sLyr'));
+  $('sShake').value = ui.shake; fill($('sShake'));
   st.setProperty('--accent-rgb', a.join(','));
   st.setProperty('--accent2-rgb', hexRgb(ui.accent2).join(','));
   st.setProperty('--bg', ui.bg);
@@ -2281,6 +2370,7 @@ Object.keys(THEMES).forEach(function(key){
   $(p[0]).addEventListener('input', function(){ ui[p[1]] = +this.value; changed(); });
 });
 $('sLyr').addEventListener('input', function(){ ui.lyrSize = +this.value; changed(); });
+$('sShake').addEventListener('input', function(){ ui.shake = +this.value; changed(); if(ui.shake) shakeNow(0.8); });
 $('tArt').addEventListener('change', function(){ ui.artColor = this.checked; artAccent = null; changed(); if(cur >= 0) artColor(cur); });
 [['tSquare', 'square'], ['tStars', 'stars'], ['tMoon', 'moon'], ['tRing', 'ring'], ['tClunk', 'clunk'], ['tCompact', 'compact']].forEach(function(p){
   $(p[0]).addEventListener('change', function(){ ui[p[1]] = this.checked; changed(); });
@@ -2300,7 +2390,7 @@ function applyIcon(){
   $('favicon').href = customIcon ? url : MOON_FAVICON;
 }
 function gotSettings(s){
-  if(Array.isArray(s.caps)){ DISC_OK = s.caps.indexOf('discord') >= 0; discUI(); tellDiscord(); IPA_OK = s.caps.indexOf('ipa') >= 0; ipaRefresh(false, true); NOWLYR_OK = s.caps.indexOf('nowLyrics') >= 0; carLyrUI(); sendLyricsMode(); HOST_OK = s.caps.indexOf('sync') >= 0; syncUI(); if(HOST_OK) setTimeout(function(){ runSync(false); }, 1500); }
+  if(Array.isArray(s.caps)){ THUMB_OK = s.caps.indexOf('thumb') >= 0; tellThumb(); DISC_OK = s.caps.indexOf('discord') >= 0; discUI(); tellDiscord(); IPA_OK = s.caps.indexOf('ipa') >= 0; ipaRefresh(false, true); NOWLYR_OK = s.caps.indexOf('nowLyrics') >= 0; carLyrUI(); sendLyricsMode(); HOST_OK = s.caps.indexOf('sync') >= 0; syncUI(); if(HOST_OK) setTimeout(function(){ runSync(false); }, 1500); }
   customIcon = !!s.customIcon; iconVersion = s.iconVersion || 0;
   $('pSongs').value = s.songs || ''; $('pIcons').value = s.icons || ''; $('pLyrics').value = s.lyrics || '';
   applyIcon();

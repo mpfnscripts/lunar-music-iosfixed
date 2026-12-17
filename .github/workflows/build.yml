@@ -4,6 +4,7 @@ on:
   push:
     paths-ignore:
       - 'android/**'
+      - 'windows/**'
       - '.github/workflows/android.yml'
   workflow_dispatch:
 
